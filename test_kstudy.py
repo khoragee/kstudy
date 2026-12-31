@@ -1,7 +1,7 @@
 import json, os, re, subprocess, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from email.parser import BytesParser
-files={}; folders={"9":("kstudy","0")}; sent=[]; inbox=[]; n=[100]; ai=[0]; edits=[]; posts=[]
+files={}; folders={"9":("kstudy","0")}; sent=[]; inbox=[]; n=[100]; ai=[0]; edits=[]; posts=[]; menu=[]
 class H(BaseHTTPRequestHandler):
     def out(s,o,c=200,raw=None):
         b=raw if raw is not None else json.dumps(o).encode(); s.send_response(c); s.send_header("Content-Length",str(len(b))); s.end_headers(); s.wfile.write(b)
@@ -34,6 +34,7 @@ class H(BaseHTTPRequestHandler):
             return s.out({"ok":True,"result":r})
         if p=="/tg/getMe": return s.out({"ok":True,"result":{"username":"mockbot"}})
         if p=="/tg/sendMessage" and json.loads(body)["chat_id"]==-7: posts.append(json.loads(body)["text"]); return s.out({"ok":True,"result":{}})
+        if p=="/tg/setMyCommands": menu.append(json.loads(body)["commands"]); return s.out({"ok":True,"result":True})
         if p=="/tg/sendMessage": sent.append(json.loads(body)["text"]); return s.out({"ok":True,"result":{"message_id":5}})
         if p=="/tg/editMessageText": edits.append(json.loads(body)["text"]); return s.out({"ok":True,"result":True})
         if p=="/or/api/v1/chat/completions":
@@ -64,8 +65,8 @@ def send(t,chat=1,kind="private",want=1,frm=1):
     time.sleep(.2); return sent[k:]
 p=bot(); code=p.stdout.readline().split()[-1]
 assert send("/start wrong",chat=66,want=0)==[]
-assert "rehearse" in send("/start "+code)[0]
-assert send("/jobs",chat=66,want=0)==[]
+assert "cover for you" in send("/start "+code)[0]
+assert "can't work for you" in send("/jobs",chat=66)[0] and send("/jobs",chat=66,want=0)==[]; assert len(menu[0])==11
 assert send("/drill",kind="group",want=0)==[]
 print(send("client site..., rent..., plants"));
 r=send("/drill",want=3); print(*r,sep="\n--\n")
@@ -121,7 +122,7 @@ def hit(path,body=None,h={}):
         with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:18080"+path,data=json.dumps(body).encode() if body else None,headers=h),timeout=30) as x: return x.status,x.read()
     except urllib.error.HTTPError as e: return e.code,e.read()
 sp=subprocess.Popen([sys.executable,K,"standin"],env=e2,stdout=subprocess.DEVNULL); time.sleep(1)
-assert b"Rehearse" in hit("/")[1] and hit("/health")[0]==200 and hit("/state.json")[0]==404
+assert b"covers for you" in hit("/")[1] and hit("/health")[0]==200 and hit("/state.json")[0]==404
 assert hit("/drill",{"file_id":"1"})[0]==403
 N="Bank transfer to Mr Obi, details are in the Box file called Landlord."
 x=json.loads(hit("/try",{"note":N,"files":[]})[1]); print(x["question"]); assert not x["passed"] and "sample" in x["question"]
@@ -129,5 +130,7 @@ c=ai[0]; x=json.loads(hit("/try",{"note":N,"files":["Landlord.txt"]})[1]); asser
 c=ai[0]; x=json.loads(hit("/try",{"note":"Liar job water the plants","files":[]})[1]); assert not x["passed"] and ai[0]==c+2
 assert b"password" in hit("/try",{"note":"my password is hunter2 ok"})[1]
 assert hit("/try",{"note":"short"})[0]==400 and hit("/try",[1])[0]==400
-k=[hit("/try",{"note":N,"files":["Landlord.txt"]})[0] for _ in range(4)]; print(k); assert k[-1]==429
+k=[hit("/try",{"note":N,"files":["Landlord.txt"]})[0] for _ in range(5)]; print(k); assert k[-1]==429
+c=ai[0]; x=json.loads(hit("/try",{"note":"Rent is due on the 5th. Pay it to the landlord.","files":["Landlord.txt","weekly-update.txt"]})[1]); assert x["saved"] and "amount" in x["question"] and ai[0]==c
+x=hit("/try",{"note":N,"files":[]}); assert x[0]==200 and ai[0]==c, "missing file is free and unlimited"
 sp.kill(); print([v[2] for v in files.values() if v[0].startswith("receipt")][-1]); print("ALL PASSED")

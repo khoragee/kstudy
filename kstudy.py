@@ -268,17 +268,8 @@ def files_needed(page, answer):
     return seen
 
 
-def attempt(page, shelf, read):
-    """One try by the stand-in. `shelf` is every file it could open."""
-    opened = ""
-    for e in shelf:
-        if (e["type"] == "file" and e["name"].lower().endswith((".txt", ".md", ".csv"))
-                and len(plain(e["name"])) > 2 and plain(e["name"]) in squash(page)):
-            opened += "\n\nOPENED FILE %s:\n%s" % (e["name"], read(e["id"])[:4000])
-    answer = ask_ai(STANDIN_PROMPT, "HANDOVER PAGE:\n" + page + opened)
-    steps = answer.get("steps") if isinstance(answer.get("steps"), list) else []
-    steps = [{"do": str(x.get("do", ""))[:300], "quote": str(x.get("quote", ""))[:300]}
-             for x in steps[:12] if isinstance(x, dict)]
+def missing_file(page, shelf, answer, steps):
+    """A named file that isn't there, or a named folder with nothing in it."""
     for key, name in files_needed(page, answer).items():
         match = [e for e in shelf if plain(e["name"]) == key]
         if not match:  # "Updates tomorrow" still means the folder "Updates"
@@ -290,6 +281,25 @@ def attempt(page, shelf, read):
         if match[0]["type"] == "folder" and not any(e["parent"] == match[0]["id"] for e in shelf):
             return {"passed": False, "kind": "file", "steps": steps, "question":
                     "I found the folder \"%s\", but it's empty. Add what's needed, then reply: done" % name}
+
+
+def attempt(page, shelf, read):
+    """One try by the stand-in. `shelf` is every file it could open."""
+    opened = ""
+    for e in shelf:
+        if (e["type"] == "file" and e["name"].lower().endswith((".txt", ".md", ".csv"))
+                and len(plain(e["name"])) > 2 and plain(e["name"]) in squash(page)):
+            opened += "\n\nOPENED FILE %s:\n%s" % (e["name"], read(e["id"])[:4000])
+    gone = missing_file(page, shelf, {}, [])
+    if gone:  # plain from the page itself, so don't spend an AI call on it
+        return gone
+    answer = ask_ai(STANDIN_PROMPT, "HANDOVER PAGE:\n" + page + opened)
+    steps = answer.get("steps") if isinstance(answer.get("steps"), list) else []
+    steps = [{"do": str(x.get("do", ""))[:300], "quote": str(x.get("quote", ""))[:300]}
+             for x in steps[:12] if isinstance(x, dict)]
+    gone = missing_file(page, shelf, answer, steps)
+    if gone:
+        return gone
     passed, question = grade(page + opened, answer)
     return {"passed": passed, "kind": "fact", "question": question, "steps": steps}
 
@@ -317,16 +327,72 @@ SAMPLE = {
 }
 
 
-def public_try(note, files):
-    """The web demo. It never touches the owner's Box: the shelf below is made up."""
+def sample_shelf(files):
     shelf = [{"type": "folder", "id": "U", "name": "Updates", "parent": "0"}]
-    shelf += [{"type": "file", "id": n, "name": n, "parent": "U" if n == "weekly-update.txt" else "0"}
-              for n in SAMPLE if n in files]
-    r = evaluate(note, shelf, SAMPLE.__getitem__)
+    return shelf + [{"type": "file", "id": n, "name": n, "parent": "U" if n == "weekly-update.txt" else "0"}
+                    for n in SAMPLE if n in files]
+
+
+def public_try(note, files):
+    """The web demo. It never touches the owner's Box: the shelf is made up."""
+    r = evaluate(note, sample_shelf(files), SAMPLE.__getitem__)
     if r["kind"] == "file":
         r["question"] = r["question"].replace("your %s folder in Box" % FOLDER, "the sample Box folder")
         r["question"] = re.sub(r" Add (it there|what's needed), then reply: done$", "", r["question"])
     return r
+
+
+EXAMPLES = {
+    "vague": "Rent is due on the 5th. Pay it to the landlord.",
+    "rent": "Rent is due on the 5th of every month. Pay 150,000 naira by bank transfer to Mr Obi from the "
+            "household account in the GTB app. His account number is in the Box file called Landlord. Use the "
+            "reference \"Rent January\". The app login is kept in our password manager.",
+    "weekly": "Every Monday at 10am Lagos time, post the weekly update in the Telegram group called KStudy Test. "
+              "You are already a member and allowed to post. Open weekly-update.txt in the Box folder called "
+              "Updates, copy the whole text, and send it as one message.",
+}
+SAVED = os.path.join(DATA, "saved.json")
+SAVED_LOCK = threading.Lock()
+# KStudy's own reply to this note on Telegram, 31 December 2026, 7:19 AM Lagos time.
+FIRST_SAVED = {"vague": {"passed": False, "kind": "fact", "steps": [], "saved": "31 Dec 2026",
+                         "question": "What is the rent amount and where should I pay it?"}}
+
+
+def example_name(note):
+    return next((k for k, v in EXAMPLES.items() if squash(v) == squash(note)), None)
+
+
+def saved_results():
+    try:
+        with open(SAVED) as f:
+            return dict(FIRST_SAVED, **json.load(f))
+    except (OSError, ValueError):
+        return dict(FIRST_SAVED)
+
+
+def demo_result(note, files, refuse):
+    """An example's first real answer is kept and shown again, marked as saved.
+    Anything else runs live. Returns (status, body)."""
+    name = example_name(note) if set(files) >= set(SAMPLE) else None
+    if name:
+        old = saved_results().get(name)
+        if old:
+            return 200, old
+    shelf = sample_shelf(files)
+    if not missing_file(note, shelf, {}, []):  # that check is free, so it has no limit
+        why = refuse()
+        if why:
+            return 429, {"error": why}
+    result = public_try(note, files)
+    if name:
+        with SAVED_LOCK:
+            keep = saved_results()
+            keep[name] = dict(result, saved=now_local().strftime("%d %b %Y"))
+            os.makedirs(DATA, mode=0o700, exist_ok=True)
+            with open(SAVED + ".tmp", "w") as f:
+                json.dump(keep, f, indent=1)
+            os.replace(SAVED + ".tmp", SAVED)
+    return 200, result
 
 
 class Limits:
@@ -413,13 +479,12 @@ class StandinServer(BaseHTTPRequestHandler):
         if not LIMITS.slots.acquire(timeout=20):
             return self.reply(503, {"error": "Two drills are already running. Try again in a minute."})
         try:
-            why = LIMITS.refuse(self.headers.get("Fly-Client-IP") or self.client_address[0])
-            if why:
-                return self.reply(429, {"error": why})
-            self.reply(200, public_try(note, files))
+            who = self.headers.get("Fly-Client-IP") or self.client_address[0]
+            self.reply(*demo_result(note, files, lambda: LIMITS.refuse(who)))
         except Problem as e:
             print("demo failed:", e, flush=True)
-            self.reply(502, {"error": "The AI model didn't answer. Your note is fine, so please try again."})
+            self.reply(502, {"error": "The free AI model isn't answering right now. The examples above still work, "
+                                             "and so does taking a file away."})
         finally:
             LIMITS.slots.release()
 
@@ -451,7 +516,18 @@ SPLIT_PROMPT = """The user describes one or more jobs someone else may have to c
 Split them. Reply with JSON only: {"jobs": [{"title": "3 to 6 words", "details": "everything the user said about it"}]}
 Keep the user's own facts and wording. NEVER add a fact, step, name or tool they did not mention."""
 
-HELP = """I'm KStudy. I rehearse your absence.
+COMMANDS = [("jobs", "Your jobs and their scores"), ("drill", "Run the fire drill"),
+            ("auto", "Let me do a cleared job: /auto 1 mon 10:00"), ("draft", "See what I'd post, then approve it"),
+            ("away", "Go offline, I'll cover"), ("back", "Come back and get a report"),
+            ("edit", "Rewrite a job: /edit 2 new text"), ("skip", "Skip the current question"),
+            ("wrong", "Tell me I got a job wrong"), ("delete", "Forget a job"), ("help", "How this works")]
+
+VISITOR = """I'm KStudy, a personal agent that covers for one person, so I can't work for you here.
+
+See what I do and run a fire drill yourself:
+""" + os.environ.get("KSTUDY_SITE", "https://kstudy-standin-cauwf.sprites.app")
+
+HELP = """I'm KStudy. I cover for you while you're offline, but only on jobs I've proved I can do.
 
 1. Tell me your jobs in plain words.
 2. Send /drill. A stand-in who knows only your Box folder tries each one.
@@ -483,6 +559,7 @@ class Bot:
             with open(self.file) as f:
                 self.s.update(json.load(f))
         self.code = secrets.token_hex(4)
+        self.greeted = set()
         self.folder = box_folder(FOLDER)
         self.reports = None
 
@@ -867,12 +944,19 @@ class Bot:
                 self.say(HELP)
             return
         if chat.get("id") != self.s["owner"]:
+            if chat["id"] not in self.greeted and len(self.greeted) < 500:  # once each, never a chat
+                self.greeted.add(chat["id"])
+                self.tg("sendMessage", {"chat_id": chat["id"], "text": VISITOR})
             return
         if not text:
             return self.say("I can only read text for now.")
         self.handle(text)
 
     def run(self):
+        try:  # the "/" menu people see in Telegram
+            self.tg("setMyCommands", {"commands": [{"command": c, "description": d} for c, d in COMMANDS]})
+        except Problem as e:
+            print("couldn't set the command menu:", e, flush=True)
         if self.s["owner"] is None:
             print("Send this to your bot on Telegram:  /start " + self.code, flush=True)
         print("KStudy is running. Ctrl+C stops it.", flush=True)

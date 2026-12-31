@@ -1,6 +1,6 @@
 # KStudy
 
-**Rehearse your absence.** KStudy is a personal agent that finds out whether someone else could cover for you, before you go offline.
+**Go offline. Your work keeps moving.** KStudy is a personal agent on Telegram that covers your jobs while you're away. It has to prove it can do a job before it's allowed to touch it.
 
 Built for Fly.io Hack-mas 2026. Live demo: https://kstudy-standin-cauwf.sprites.app
 
@@ -11,6 +11,23 @@ Built for Fly.io Hack-mas 2026. Live demo: https://kstudy-standin-cauwf.sprites.
 3. When it gets stuck, it asks one question. Your answer goes on the page and it tries again.
 4. Three passes in a row clears a job. You can then let KStudy do a cleared job itself while you're away.
 5. When you're back, it reports what it did, what it refused and why.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| plain text | Adds your jobs. Each becomes a page in Box |
+| `/jobs` | Shows every job and its score |
+| `/drill` | Runs the fire drill |
+| `/skip` | Skips the current question |
+| `/edit 2 new text` | Rewrites a job |
+| `/draft 1` | Shows what it would post, for you to approve |
+| `/auto 1 mon 10:00` | Lets it do a cleared job on schedule |
+| `/away` and `/back` | Goes offline, then reports what it did and refused |
+| `/wrong 1` | Takes away its permission until it passes again |
+| `/delete 2` | Forgets a job |
+
+The bot belongs to one person. Anyone else who messages it gets a link to the web demo.
 
 ## Why two Sprites
 
@@ -38,6 +55,10 @@ The Box folder is the product. It's what a real person would open if you disappe
 - Editing a page resets its score to zero.
 - Before acting, KStudy checks the job once more. If that fails, it doesn't act.
 - Messages that look like passwords or keys aren't saved.
+
+## The web demo
+
+The chat at the top of the page replays real messages from 31 December 2026. In the drill box, each example's first real result is saved and labelled as saved. Any other note runs live, up to a daily limit. Missing files are caught without using the AI.
 
 ## Limits
 
