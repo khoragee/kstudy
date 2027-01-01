@@ -1,7 +1,7 @@
 import json, os, re, subprocess, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from email.parser import BytesParser
-files={}; folders={"9":("kstudy","0")}; sent=[]; inbox=[]; n=[100]; ai=[0]; edits=[]; posts=[]; menu=[]
+files={}; folders={"9":("kstudy","0")}; sent=[]; inbox=[]; n=[100]; ai=[0]; edits=[]; posts=[]; menu=[]; calls=[]
 class H(BaseHTTPRequestHandler):
     def out(s,o,c=200,raw=None):
         b=raw if raw is not None else json.dumps(o).encode(); s.send_response(c); s.send_header("Content-Length",str(len(b))); s.end_headers(); s.wfile.write(b)
@@ -34,6 +34,7 @@ class H(BaseHTTPRequestHandler):
             return s.out({"ok":True,"result":r})
         if p=="/tg/getMe": return s.out({"ok":True,"result":{"username":"mockbot"}})
         if p=="/tg/sendMessage" and json.loads(body)["chat_id"]==-7: posts.append(json.loads(body)["text"]); return s.out({"ok":True,"result":{}})
+        if p in ("/tg/deleteWebhook","/tg/setWebhook","/tg/answerCallbackQuery"): calls.append((p,json.loads(body))); return s.out({"ok":True,"result":True})
         if p=="/tg/setMyCommands": menu.append(json.loads(body)["commands"]); return s.out({"ok":True,"result":True})
         if p=="/tg/sendMessage": sent.append(json.loads(body)["text"]); return s.out({"ok":True,"result":{"message_id":5}})
         if p=="/tg/editMessageText": edits.append(json.loads(body)["text"]); return s.out({"ok":True,"result":True})
@@ -52,7 +53,7 @@ class H(BaseHTTPRequestHandler):
             return s.out({"choices":[{"message":{"content":"Sure!\n```json\n"+json.dumps(r)+"\n```"}}]})
         s.out({},404)
 srv=ThreadingHTTPServer(("127.0.0.1",0),H); PORT=srv.server_port; threading.Thread(target=srv.serve_forever,daemon=True).start()
-d=tempfile.mkdtemp(); env=dict(os.environ,SPRITES_GATEWAY="http://127.0.0.1:%d"%PORT,KSTUDY_DATA=d,KSTUDY_BACKOFF="0",KSTUDY_AI_TIMEOUT="1.5",PYTHONUNBUFFERED="1")
+d=tempfile.mkdtemp(); env=dict(os.environ,SPRITES_GATEWAY="http://127.0.0.1:%d"%PORT,KSTUDY_DATA=d,KSTUDY_BACKOFF="0",KSTUDY_AUTO="0",KSTUDY_AI_TIMEOUT="1.5",PYTHONUNBUFFERED="1")
 K=os.path.join(os.path.dirname(os.path.abspath(__file__)),"kstudy.py")
 print(subprocess.run([sys.executable,K,"check"],env=env,capture_output=True,text=True).stdout)
 def bot(extra={}):

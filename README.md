@@ -6,28 +6,51 @@ Built for Fly.io Hack-mas 2026. Live demo: https://kstudy-standin-cauwf.sprites.
 
 ## What it does
 
-1. You tell a Telegram bot your jobs in plain words. Each one becomes a page in a Box folder.
-2. You run a **fire drill**. A second, separate Sprite plays your stand-in. It gets only the Box folder, not your chats, and tries each job.
-3. When it gets stuck, it asks one question. Your answer goes on the page and it tries again.
-4. Three passes in a row clears a job. You can then let KStudy do a cleared job itself while you're away.
-5. When you're back, it reports what it did, what it refused and why.
+You talk to it in plain English on Telegram:
+
+> **You, 1:32 AM:** I'm off till 9am, post the weekly update today at 2am
+>
+> **KStudy:** Here's my plan. You're offline from now until 09:00. I'll post to Kstudy test at 02:00: "This week KStudy learned to test itself..." `[Yes, go]` `[No, cancel]`
+>
+> **KStudy, in the group at 2:00 AM:** This week KStudy learned to test itself, plan from plain English and run without my PC.
+
+That is shortened from a real run on 1 January 2027.
+
+1. **Tell it your jobs.** Each one becomes a page in a Box folder.
+2. **It tests itself.** A second, separate Sprite plays your stand-in. It gets only the Box folder, not your chats, and tries each job. Nobody has to start this.
+3. **It asks when it's stuck.** One question at a time. Your answer goes on the page and it tries again.
+4. **It covers for you.** Three passes in a row clears a job. You approve the plan, and it checks the job once more right before it acts.
+5. **It reports back** when you said you'd return: what it did, what it refused and why.
+
+It also warns you within a day of a scheduled job if something is wrong, such as an old draft. If a job comes due while you're around, it asks first.
 
 ## Commands
 
+Plain English covers most of it. These are there if you want them.
+
 | Command | What it does |
 |---|---|
-| plain text | Adds your jobs. Each becomes a page in Box |
 | `/jobs` | Shows every job and its score |
-| `/drill` | Runs the fire drill |
+| `/drill` | Runs a fire drill right now |
 | `/skip` | Skips the current question |
 | `/edit 2 new text` | Rewrites a job |
 | `/draft 1` | Shows what it would post, for you to approve |
-| `/auto 1 mon 10:00` | Lets it do a cleared job on schedule |
+| `/auto 1 mon 10:00` | Lets it do a cleared job every week |
 | `/away` and `/back` | Goes offline, then reports what it did and refused |
 | `/wrong 1` | Takes away its permission until it passes again |
 | `/delete 2` | Forgets a job |
 
 The bot belongs to one person. Anyone else who messages it gets a link to the web demo.
+
+## Built to sleep
+
+`kstudy-main` doesn't need to stay awake to wait for you.
+
+- Telegram messages arrive by webhook, and the request wakes the Sprite.
+- A Sprites automation wakes it every 15 minutes to look for work.
+- Before any work it takes a keep-awake lease, and lets go when the queue is empty.
+- Messages are written to disk before Telegram is told they arrived, so a sleep or crash doesn't lose them.
+- Its own tests are capped at 10 a day, to stay inside free AI limits.
 
 ## Why two Sprites
 
@@ -58,13 +81,14 @@ The Box folder is the product. It's what a real person would open if you disappe
 
 ## The web demo
 
-The chat at the top of the page replays real messages from 31 December 2026. In the drill box, each example's first real result is saved and labelled as saved. Any other note runs live, up to a daily limit. Missing files are caught without using the AI.
+The chat at the top of the page replays real messages from 1 January 2027. In the drill box, each example's first real result is saved and labelled as saved. Any other note runs live, up to a daily limit. Missing files are caught without using the AI.
 
 ## Limits
 
 - It can do one kind of job by itself: posting a prepared text file from Box to one linked Telegram group. Everything else goes to your human cover.
 - The stand-in is an AI model and can misjudge a page.
-- Scheduled jobs only run while the bot process is running.
+- It wakes every 15 minutes, so a job can start up to 15 minutes after its set time. More than an hour late, it leaves the job for you.
+- Commands in plain English depend on the AI model answering. `/auto` and `/away` work without that step.
 - The connector can reach the whole Box account, so use a separate account for it.
 
 ## Run it
@@ -88,7 +112,7 @@ fly sprites services register -o ORG kstudy-standin http --port 8080 --cwd /home
 fly sprites config update -o ORG kstudy-standin --url-auth public
 ```
 
-Then on `kstudy-main`:
+Then set up `kstudy-main`. Open a console on it once to check the connectors and link your Telegram account:
 
 ```
 export KSTUDY_SECRET=PASSWORD
@@ -97,16 +121,46 @@ python3 kstudy.py check
 python3 kstudy.py
 ```
 
-Send the `/start` code it prints to your bot. That locks the bot to you.
+Send the `/start` code it prints to your bot. That locks the bot to you. Stop it with Ctrl+C, then run it as a service that can sleep:
+
+```
+fly sprites config update -o ORG kstudy-main --url-auth public --idle-timeout 15s
+fly sprites services register -o ORG kstudy-main http --port 8080 --cwd /home/sprite --env KSTUDY_SECRET=PASSWORD --env KSTUDY_STANDIN_URL=https://YOUR-STANDIN.sprites.app --env KSTUDY_URL=https://YOUR-MAIN.sprites.app --env KSTUDY_DATA=/home/sprite/kstudy_data -- python3 /home/sprite/kstudy.py serve
+```
+
+Last, add the timer and a monthly spend limit:
+
+```
+fly sprites automations create -o ORG kstudy-main heartbeat --cron "*/15 * * * *" --timezone Africa/Lagos --exec --after sleep_if_woken --timeout 10m -- env KSTUDY_DATA=/home/sprite/kstudy_data python3 /home/sprite/kstudy.py wake
+fly sprites spend-limit set -o ORG kstudy-main 0.30
+```
+
+The URL is public so Telegram can reach it. Requests without the right secret header are refused, and visitors are sent to the web demo.
+
+## Settings
+
+| Variable | Default | What it does |
+|---|---|---|
+| `KSTUDY_AUTO` | `1` | `0` turns off self-testing |
+| `KSTUDY_TESTS` | `10` | Self-tests per day |
+| `KSTUDY_UTC_OFFSET` | `1` | Your time zone, in hours from UTC |
+| `KSTUDY_MODEL` | `openrouter/free` | Any OpenRouter model |
+| `KSTUDY_SITE` | the live demo | Where visitors are sent |
 
 ## Test
 
-`python3 test_kstudy.py` runs the whole flow against fake Box, Telegram and AI services. No accounts or packages needed.
+```
+python3 test_kstudy.py
+python3 test_autonomy.py
+```
+
+Both run against fake Box, Telegram and AI services. No accounts or packages needed.
 
 ## Files
 
 - `kstudy.py`: the bot, the stand-in and the demo server (Python standard library only)
 - `demo.html`: the web demo
-- `test_kstudy.py`: the tests
+- `test_kstudy.py`: drills, drafts, permissions and the web demo
+- `test_autonomy.py`: self-testing, plain-English plans, scheduling and the webhook
 
 Built with Claude.

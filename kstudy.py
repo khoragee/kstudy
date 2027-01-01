@@ -2,7 +2,9 @@
 """KStudy - rehearse your absence.
 
   python3 kstudy.py check     test the three connectors
-  python3 kstudy.py           run the Telegram bot (on kstudy-main)
+  python3 kstudy.py serve     run the bot so its Sprite can sleep between messages (on kstudy-main)
+  python3 kstudy.py wake      let the running bot do anything that's due (called on a schedule)
+  python3 kstudy.py           run the bot in this window instead, for testing
   python3 kstudy.py standin   run the stand-in server (on kstudy-standin)
 
 Python standard library only. No API keys: every call goes through the
@@ -11,10 +13,13 @@ Sprites gateway, which attaches the credential outside this machine.
 import datetime
 import hashlib
 import hmac
+import http.client
 import json
 import os
 import re
 import secrets
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -31,6 +36,9 @@ DATA = os.environ.get("KSTUDY_DATA", os.path.expanduser("~/kstudy_data"))
 STANDIN_URL = os.environ.get("KSTUDY_STANDIN_URL", "").rstrip("/")
 SECRET = os.environ.get("KSTUDY_SECRET", "")
 PASSES_NEEDED = 3
+SELF_DRILL = os.environ.get("KSTUDY_AUTO", "1") != "0"  # test jobs without being told to
+TESTS_A_DAY = int(os.environ.get("KSTUDY_TESTS", 10))   # its own tests, to stay inside free AI limits
+SITE = os.environ.get("KSTUDY_SITE", "https://kstudy-standin-cauwf.sprites.app")
 UTC_OFFSET = float(os.environ.get("KSTUDY_UTC_OFFSET", 1))  # Lagos
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 LATE_LIMIT = 60  # minutes; a job missed by more than this waits for a human
@@ -48,7 +56,7 @@ class Problem(Exception):
 
 # ---------------------------------------------------------------- HTTP
 
-def http(method, url, body=None, headers=None, timeout=90):
+def fetch(method, url, body=None, headers=None, timeout=90):
     headers = dict(headers or {})
     if isinstance(body, (dict, list)):
         body = json.dumps(body).encode()
@@ -69,7 +77,7 @@ _bases = {}
 def base(which):
     """Gateway URL for 'box', 'openrouter' or 'telegram'. Never prints the list."""
     if which not in _bases:
-        status, raw = http("GET", GATEWAY + "/list", timeout=30)
+        status, raw = fetch("GET", GATEWAY + "/list", timeout=30)
         if status != 200:
             raise Problem("gateway list returned %s" % status)
         for c in json.loads(raw).get("connections", []):
@@ -85,7 +93,7 @@ def base(which):
 # ---------------------------------------------------------------- Box
 
 def box_json(method, path, body=None):
-    status, raw = http(method, base("box") + path, body)
+    status, raw = fetch(method, base("box") + path, body)
     if status >= 300:
         raise Problem("Box %s %s returned %s" % (method, path, status))
     return json.loads(raw)
@@ -109,7 +117,7 @@ def box_folder(name, parent="0"):
 
 
 def box_read(file_id):
-    status, raw = http("GET", base("box") + "/2.0/files/%s/content" % file_id)
+    status, raw = fetch("GET", base("box") + "/2.0/files/%s/content" % file_id)
     if status != 200:
         raise Problem("Box download returned %s" % status)
     return raw.decode("utf-8", "replace")
@@ -127,7 +135,7 @@ def box_write(folder, name, text):
         "Content-Type: text/markdown\r\n\r\n%s\r\n--%s--\r\n"
         % (mark, json.dumps(attrs), mark, name, text, mark)
     ).encode()
-    status, raw = http("POST", base("box") + path, body,
+    status, raw = fetch("POST", base("box") + path, body,
                        {"Content-Type": "multipart/form-data; boundary=" + mark})
     if status >= 300:
         raise Problem("Box upload returned %s" % status)
@@ -151,7 +159,7 @@ def ask_ai(system, user):
                                              "/chat/completions"]
         try:
             for path in paths:
-                status, raw = http("POST", base("openrouter") + path, payload,
+                status, raw = fetch("POST", base("openrouter") + path, payload,
                                    timeout=float(os.environ.get("KSTUDY_AI_TIMEOUT", 45)))
                 if status != 404 or path == paths[-1]:
                     break
@@ -421,7 +429,7 @@ LIMITS = Limits()
 def run_standin(file_id):
     """Use the separate Sprite if configured, else a blank process on this one."""
     if STANDIN_URL:
-        status, raw = http("POST", STANDIN_URL + "/drill", {"file_id": file_id},
+        status, raw = fetch("POST", STANDIN_URL + "/drill", {"file_id": file_id},
                            {"X-KStudy-Secret": SECRET}, timeout=600)
         if status != 200:
             raise Problem("stand-in Sprite returned %s" % status)
@@ -525,28 +533,64 @@ COMMANDS = [("jobs", "Your jobs and their scores"), ("drill", "Run the fire dril
 VISITOR = """I'm KStudy, a personal agent that covers for one person, so I can't work for you here.
 
 See what I do and run a fire drill yourself:
-""" + os.environ.get("KSTUDY_SITE", "https://kstudy-standin-cauwf.sprites.app")
+""" + SITE
 
 HELP = """I'm KStudy. I cover for you while you're offline, but only on jobs I've proved I can do.
 
-1. Tell me your jobs in plain words.
-2. Send /drill. A stand-in who knows only your Box folder tries each one.
-3. Answer what it asks. I fix the page and it tries again.
+Just talk to me:
+- Tell me your jobs. I test myself on them and only ask when I'm stuck.
+- "I'm off till Monday, post the update at 10" and I'll set it up for your OK.
+- "I'm back" and I'll tell you what happened.
 
-A job is cleared after %d passes in a row.
+If you'd rather use commands, tap the menu.
 
-/jobs - your jobs and their scores
-/drill - run the fire drill
-/skip - skip the current question
-/auto 1 mon 10:00 - let me do job 1 on schedule once it's cleared
-/auto 1 off - stop that
-/draft 1 - see what I'd post, then approve it
-/away - go offline, I cover the cleared jobs
-/back - come back and get a report
-/edit 2 new text - rewrite job 2
-/delete 2 - forget job 2
-
+A job is cleared after %d clean tests in a row. I never make payments.
 Never send me passwords. Tell me where they're kept instead.""" % PASSES_NEEDED
+
+PLAN_PROMPT = """You read one message to a personal agent and say what its owner wants. Reply with JSON only:
+{"kind": "going_away" or "schedule" or "coming_back" or "status" or "other",
+ "back": "YYYY-MM-DD HH:MM when they return, or empty if not said",
+ "do": [{"job": number, "date": "YYYY-MM-DD", "time": "HH:MM or empty if not said"}]}
+going_away: they will be offline. schedule: they want a job done at a set time but are not leaving.
+Only use job numbers from the list. Only list jobs they asked to have done. Work out dates from the
+current time given. If they give a return day but no hour, use 09:00. Never invent a time for a job."""
+ABOUT_TIME = re.compile(r"\b(off|away|offline|out|travel\w*|leav\w+|holiday|vacation|break|busy|sleep\w*|unavailable"
+                        r"|back|return\w*|home|status|happened|going on|schedule|tomorrow|tonight|today"
+                        r"|till|until|(?:mon|tues|wednes|thurs|fri|satur|sun)day)\b", re.I)
+YES = re.compile(r"(yes|yh|yeah|yep|ok|okay|sure|go|go ahead|do it|confirm)[.! ]*", re.I)
+NO = re.compile(r"(no|nope|cancel|stop|don't|dont|change)[.! ]*", re.I)
+
+
+def awake(on, minutes=10):
+    """Hold this Sprite awake while work is running, or let it go. True if Fly agreed."""
+    want = ["keep-awake", "--for", "%dm" % minutes] if on else ["keep-awake", "--release"]
+    tool = shutil.which("sprite-env") or next((p for p in (
+        "/.sprite/bin/sprite-env", "/usr/local/bin/sprite-env", "/usr/bin/sprite-env") if os.path.exists(p)), None)
+    if tool:
+        try:
+            if subprocess.run([tool] + want, capture_output=True, timeout=15).returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:  # the same thing through the Sprite's own socket
+        line = http.client.HTTPConnection("sprite", timeout=10)
+        line.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        line.sock.settimeout(10)
+        line.sock.connect("/.sprite/api.sock")
+        line.request("PUT" if on else "DELETE", "/v1/tasks/kstudy",
+                     json.dumps({"expire": "%dm" % minutes}) if on else None, {"Content-Type": "application/json"})
+        return line.getresponse().status < 300
+    except (OSError, AttributeError, http.client.HTTPException):
+        return False
+
+
+def hold(minutes=10):
+    if not awake(True, minutes):
+        print("warning: couldn't ask Fly to stay awake", flush=True)
+
+
+def let_sleep():
+    awake(False)
 
 
 class Bot:
@@ -554,13 +598,17 @@ class Bot:
         os.makedirs(DATA, mode=0o700, exist_ok=True)
         self.file = os.path.join(DATA, "state.json")
         self.s = {"owner": None, "offset": 0, "jobs": [], "asking": None, "queue": [], "next": 1,
-                  "group": None, "away": None, "log": []}
+                  "group": None, "away": None, "log": [], "until": None, "plan": None,
+                  "tests": {}, "rest": 0, "asked": 0, "nudged": False, "heads": {}, "hook": None, "folder": None}
         if os.path.exists(self.file):
             with open(self.file) as f:
                 self.s.update(json.load(f))
         self.code = secrets.token_hex(4)
         self.greeted = set()
-        self.folder = box_folder(FOLDER)
+        if not self.s["folder"]:
+            self.s["folder"] = box_folder(FOLDER)
+            self.save()
+        self.folder = self.s["folder"]
         self.reports = None
 
     def save(self):
@@ -569,14 +617,17 @@ class Bot:
         os.replace(self.file + ".tmp", self.file)
 
     def tg(self, method, body, timeout=60):
-        status, raw = http("POST", base("telegram") + "/" + method, body, timeout=timeout)
+        status, raw = fetch("POST", base("telegram") + "/" + method, body, timeout=timeout)
         if status != 200:
             raise Problem("Telegram %s returned %s" % (method, status))
         return json.loads(raw)["result"]
 
-    def say(self, text):
+    def say(self, text, buttons=None):
         for i in range(0, len(text), 4000):
-            m = self.tg("sendMessage", {"chat_id": self.s["owner"], "text": text[i:i + 4000]})
+            body = {"chat_id": self.s["owner"], "text": text[i:i + 4000]}
+            if buttons and i + 4000 >= len(text):
+                body["reply_markup"] = {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in buttons]]}
+            m = self.tg("sendMessage", body)
         return m.get("message_id")
 
     def progress(self, mid, text):
@@ -619,7 +670,199 @@ class Bot:
             self.s["jobs"].append(j)
             self.save()
             lines.append("%d. %s" % (jid, title))
-        self.say("Saved to Box:\n" + "\n".join(lines) + "\n\nAdd more, or send /drill.")
+        if not SELF_DRILL:
+            return self.say("Saved to Box:\n" + "\n".join(lines) + "\n\nAdd more, or send /drill.")
+        self.say("Saved to Box:\n" + "\n".join(lines) + "\n\nI'm testing myself on this now. "
+                 "I'll only bother you if I get stuck.")
+        self.train()
+
+    # ---- learning by itself
+
+    def may_test(self):
+        today = now_local().strftime("%Y-%m-%d")
+        if self.s["tests"].get("day") != today:
+            self.s["tests"] = {"day": today, "n": 0}
+        if self.s["tests"]["n"] >= TESTS_A_DAY:
+            return False
+        self.s["tests"]["n"] += 1
+        self.save()
+        return True
+
+    def waiting(self):
+        ids = {q["id"] for q in self.s["queue"]}
+        return ids | ({self.s["asking"]["id"]} if self.s["asking"] else set())
+
+    def train(self, only=None):
+        """Keep testing each job until it is cleared or stuck. Speaks only when there's news."""
+        skip = self.waiting()
+        todo = [j for j in ([only] if only else self.s["jobs"])
+                if j["streak"] < PASSES_NEEDED and j["id"] not in skip]
+        cleared, pause, notes = [], None, []
+        for j in todo:
+            while j["streak"] < PASSES_NEEDED and not pause:
+                if not self.may_test():
+                    pause = "I've used today's tests"
+                    break
+                hold()
+                try:
+                    r = run_standin(j["file_id"])
+                except (Problem, subprocess.TimeoutExpired, ValueError) as e:
+                    print("self-test error, job %d: %s" % (j["id"], e), flush=True)
+                    pause = "The AI isn't answering"
+                    break
+                if r["passed"]:
+                    j["streak"] += 1
+                    self.save()
+                    continue
+                j["streak"] = 0
+                self.s["queue"].append({"id": j["id"], "q": r["question"], "kind": r.get("kind")})
+                self.save()
+                notes.append("- %s: stuck on: %s" % (j["title"], r["question"]))
+                break
+            if j["streak"] >= PASSES_NEEDED:
+                cleared.append(j)
+                notes.append("- %s: cleared" % j["title"])
+            if pause:
+                break
+        if notes:
+            try:
+                self.reports = self.reports or box_folder("drill-reports", self.folder)
+                box_write(self.reports, "self-test-%s.md" % now_local().strftime("%Y%m%d-%H%M%S"),
+                          "# Self-test %s\n\n%s\n" % (now_local().strftime("%Y-%m-%d %H:%M"), "\n".join(notes)))
+            except Problem as e:
+                print("report not saved:", e, flush=True)
+        if cleared:
+            self.say("\u2705 Cleared on my own: " + ", ".join(j["title"] for j in cleared))
+        if pause:
+            first = self.s["rest"] < time.time() - 6 * 3600
+            self.s["rest"] = time.time() + 2 * 3600
+            self.save()
+            if first and todo:
+                self.say(pause + ", so I'll carry on testing later. Nothing for you to do.")
+        if not self.s["asking"]:
+            self.ask_next()
+
+    def understand(self, text):
+        """Turn a plain sentence into a plan. Nothing happens until the owner agrees. True if handled."""
+        now = now_local()
+        jobs = "\n".join("%d. %s" % (j["id"], j["title"]) for j in self.s["jobs"]) or "none"
+        try:
+            got = ask_ai(PLAN_PROMPT, "Now: %s\nJobs:\n%s\n\nMessage: %s" % (
+                now.strftime("%A %Y-%m-%d %H:%M"), jobs, text))
+        except Problem:
+            self.say("I couldn't work that out because the AI isn't answering. You can use /auto and /away instead.")
+            return True
+        kind = got.get("kind")
+        if kind == "coming_back" and self.s["away"]:
+            self.back()
+            return True
+        if kind == "status":
+            self.status()
+            return True
+        if kind not in ("going_away", "schedule"):
+            return False
+
+        def when(x):
+            try:
+                return datetime.datetime.strptime(str(x).strip(), "%Y-%m-%d %H:%M").replace(tzinfo=now.tzinfo)
+            except ValueError:
+                return None
+        back = when(got.get("back")) if kind == "going_away" else None
+        if back and not now < back < now + datetime.timedelta(days=90):
+            back = None
+        do, lines, cant = [], [], []
+        for x in got.get("do") if isinstance(got.get("do"), list) else []:
+            j = self.job(x.get("job")) if isinstance(x, dict) else None
+            if not j or any(d["id"] == j["id"] for d in do):
+                continue
+            if not str(x.get("time") or "").strip():
+                self.say("What day and time should I do \"%s\"? Tell me the whole thing again, like: "
+                         "I'm off till Monday, post the update Monday at 10am." % j["title"])
+                return True
+            at = when("%s %s" % (x.get("date"), x.get("time")))
+            if not at or not now < at < now + datetime.timedelta(days=90):
+                cant.append("%s: that time has passed, or I misread it" % j["title"])
+                continue
+            words, why = self.post_text(j)
+            if why:
+                if "doesn't mention the linked group" in why:
+                    why = "this isn't a post for %s, and posting is all I can do alone so far" % self.s["group"]["title"]
+                cant.append("%s: %s" % (j["title"], why))
+                continue
+            do.append({"id": j["id"], "date": at.strftime("%Y-%m-%d"), "day": at.weekday(),
+                       "min": at.hour * 60 + at.minute})
+            lines.append("\u2022 %s, %s\n   \u201c%s\u201d" % (
+                j["title"], at.strftime("%a %d %b at %H:%M"), words if len(words) < 160 else words[:157] + "..."))
+        if kind == "schedule" and not do:
+            if cant:
+                self.say("I can't do that by myself:\n" + "\n".join("\u2022 " + c for c in cant))
+            return bool(cant)
+        plan = {"id": secrets.token_hex(3), "away": kind == "going_away", "do": do,
+                "back": back.strftime("%Y-%m-%d %H:%M") if back else None}
+        self.s["plan"] = plan
+        self.save()
+        out = ["Here's my plan:"]
+        if plan["away"]:
+            out.append("You're offline from now until %s." % (
+                back.strftime("%a %d %b, %H:%M") if back else "you tell me you're back"))
+        if lines:
+            out.append("I'll post to %s:\n%s" % (self.s["group"]["title"], "\n".join(lines)))
+        if cant:
+            out.append("I can't do these, so they stay with a human:\n" + "\n".join("\u2022 " + c for c in cant))
+        out.append("I check myself again right before I act, and stop if anything looks off.")
+        self.say("\n\n".join(out), [("Yes, go", "yes:" + plan["id"]), ("No, cancel", "no:" + plan["id"])])
+        return True
+
+    def accept(self):
+        plan, self.s["plan"] = self.s["plan"], None
+        for d in plan["do"]:
+            j = self.job(d["id"])
+            if j:
+                j["auto"] = {"day": d["day"], "min": d["min"], "date": d["date"], "ran": None}
+        self.save()
+        if plan["away"]:
+            return self.away(plan["back"])
+        self.say("Done. It's scheduled.")
+
+    def status(self):
+        rows = []
+        for j in self.s["jobs"]:
+            at = self.next_time(j)
+            rows.append("%d. %s - %s%s" % (j["id"], j["title"], self.score(j),
+                                           at.strftime(", next %a %d %b %H:%M") if at else ""))
+        head = "You're away%s.\n\n" % (" until " + self.s["until"] if self.s["until"] else "") if self.s["away"] else ""
+        self.say(head + ("\n".join(rows) or "No jobs yet. Tell me what you need covered."))
+
+    def next_time(self, j):
+        a = j.get("auto")
+        if not a:
+            return None
+        now = now_local()
+        mid = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        for d in range(0, 91 if a.get("date") else 8):
+            at = mid + datetime.timedelta(days=d, minutes=a["min"])
+            day = at.strftime("%Y-%m-%d")
+            if (day == a["date"] if a.get("date") else at.weekday() == a["day"]) and a["ran"] != day and at > now:
+                return at
+        return None
+
+    def look_ahead(self):
+        """Once a day per job: warn about trouble before it's due, while there's time to fix it."""
+        for j in self.s["jobs"]:
+            at = self.next_time(j)
+            if not at or not 3600 < (at - now_local()).total_seconds() < 24 * 3600:
+                continue
+            key, day = str(j["id"]), at.strftime("%Y-%m-%d")
+            if self.s["heads"].get(key) == day:
+                continue
+            words, why = self.post_text(j)
+            if not why and hashlib.sha256(words.encode()).hexdigest() == j.get("last_post"):
+                why = "The draft is still the one I posted last time, so I won't repeat it."
+            self.s["heads"][key] = day
+            self.save()
+            if why:
+                self.say("Heads up: \"%s\" is due %s.\n\n%s" % (j["title"], at.strftime("%a at %H:%M"), why))
+
 
     # ---- doing jobs
 
@@ -685,8 +928,8 @@ class Bot:
             return self.say("I can't take that one yet. " + why)
         j["auto"] = {"day": DAYS.index(m[3]), "min": int(m[4]) * 60 + int(m[5]), "ran": None}
         self.save()
-        self.say("Set: every %s at %02d:%s I'll post this to %s, but only while you're /away and only "
-                 "if the job is cleared (now: %s).\n\n---\n%s" % (
+        self.say("Set: every %s at %02d:%s I'll post this to %s if the job is cleared (now: %s). "
+                 "I do it alone while you're /away, and ask first if you're around.\n\n---\n%s" % (
                      m[3].title(), int(m[4]), m[5], self.s["group"]["title"], self.score(j), text))
 
     def draft(self, arg):
@@ -715,15 +958,21 @@ class Bot:
         self.post(j, text, "you approved it")
         self.say("Posted. Receipt saved in Box.")
 
-    def away(self):
-        self.say("Checking what I can cover before you go...")
-        self.drill(quiet=True)
-        self.s["queue"], self.s["asking"] = [], None
+    def away(self, until=None):
+        if SELF_DRILL:  # it has been testing all along, and checks again before each job
+            for j in self.s["jobs"]:
+                if j.get("auto") and j["streak"] < PASSES_NEEDED and j["id"] not in self.waiting():
+                    self.train(j)
+        else:
+            self.say("Checking what I can cover before you go...")
+            self.drill(quiet=True)
+        self.s["queue"], self.s["asking"], self.s["until"] = [], None, until
         self.s["away"], self.s["log"] = now_local().strftime("%Y-%m-%d %H:%M"), []
         self.save()
         mine = [j for j in self.s["jobs"] if j.get("auto") and j["streak"] >= PASSES_NEEDED]
         rest = [j for j in self.s["jobs"] if j not in mine]
-        self.say("You're offline. /back when you return.\n\nI'll handle:\n%s\n\nLeft for your human cover:\n%s" % (
+        self.say("You're offline%s.\n\nI'll handle:\n%s\n\nLeft for your human cover:\n%s" % (
+            " until " + until if until else ". /back when you return",
             "\n".join("\u2705 " + j["title"] for j in mine) or "nothing yet",
             "\n".join("\U0001f464 %s (%s)" % (j["title"], self.score(j)) for j in rest) or "nothing"))
 
@@ -734,7 +983,7 @@ class Bot:
         rows = ["%s %s\n   %s" % (icon[x["kind"]], x["title"], x["text"]) for x in self.s["log"]]
         text = "Welcome back. Away since %s.\n\n%s" % (self.s["away"], "\n".join(rows) or "Nothing came up.")
         done = sorted({x["id"] for x in self.s["log"] if x["kind"] == "done"})
-        self.s["away"], self.s["log"] = None, []
+        self.s["away"], self.s["log"], self.s["until"] = None, [], None
         self.save()
         self.say(text + ("\n\nIf I got one wrong, tell me: " + ", ".join("/wrong %d" % i for i in done) if done else ""))
         box_write(box_folder("briefs", self.folder), "brief-%s.md" % now_local().strftime("%Y%m%d-%H%M%S"), text + "\n")
@@ -750,16 +999,56 @@ class Bot:
                  "What should I have done differently?" % (j["title"], PASSES_NEEDED))
 
     def tick(self):
-        if not self.s["away"]:
+        """Everything it does without being asked."""
+        if self.s["owner"] is None:
             return
+        self.do_due()
+        now = now_local()
+        if self.s["away"] and self.s["until"] and now.strftime("%Y-%m-%d %H:%M") >= self.s["until"]:
+            self.back()
+        if not SELF_DRILL:
+            return
+        self.look_ahead()
+        if not self.s["away"] and time.time() > self.s["rest"] and any(
+                j["streak"] < PASSES_NEEDED and j["id"] not in self.waiting() for j in self.s["jobs"]):
+            self.train()
+        if (self.s["asking"] and not self.s["nudged"] and not self.s["away"] and 8 <= now.hour < 21
+                and time.time() - self.s["asked"] > 12 * 3600):
+            self.s["nudged"] = True
+            self.save()
+            self.say("Still stuck on this one when you have a minute:\n\n" + self.s["asking"]["q"])
+
+    def offer(self, j):
+        """It's due but the owner is around, so they get the last word."""
+        words, why = self.post_text(j)
+        if j["streak"] < PASSES_NEEDED or why:
+            return self.say("\"%s\" is due now, but %s" % (j["title"], why or "I haven't cleared it yet, so it's yours."))
+        mark = hashlib.sha256(words.encode()).hexdigest()
+        if mark == j.get("last_post"):
+            return self.say("\"%s\" is due now, but the draft is the one I posted last time." % j["title"])
+        self.say("\"%s\" is due now and you're here, so it's your call. Post this to %s?\n\n%s" % (
+            j["title"], self.s["group"]["title"], words), [("Post it", "post:%d:%s" % (j["id"], mark[:12]))])
+
+    def do_due(self):
         now = now_local()
         today, minute = now.strftime("%Y-%m-%d"), now.hour * 60 + now.minute
         for j in list(self.s["jobs"]):
             a = j.get("auto")
             if not a or a["day"] != now.weekday() or a["ran"] == today or minute < a["min"]:
                 continue
+            if a.get("date") and a["date"] != today:
+                continue
+            if not self.s["away"] and not SELF_DRILL:
+                continue
             a["ran"] = today
+            if a.get("date"):
+                j["auto"] = None  # a one-off
             self.save()
+            if not self.s["away"]:
+                if minute - a["min"] <= LATE_LIMIT:
+                    self.offer(j)
+                continue
+            hold()
             if minute - a["min"] > LATE_LIMIT:
                 self.note(j, "refused", "I woke up too late for this one, so I left it.")
                 continue
@@ -843,7 +1132,7 @@ class Bot:
             item = self.s["queue"].pop(0)
             j = self.job(item["id"])
             if j:
-                self.s["asking"] = item
+                self.s["asking"], self.s["asked"], self.s["nudged"] = item, time.time(), False
                 self.save()
                 return self.say("Your stand-in got stuck on \"%s\":\n\n%s\n\nReply with the answer, or /skip."
                                 % (j["title"], item["q"]))
@@ -856,8 +1145,7 @@ class Bot:
         if cmd in ("/start", "/help"):
             return self.say(HELP)
         if cmd == "/jobs":
-            rows = ["%d. %s - %s" % (j["id"], j["title"], self.score(j)) for j in self.s["jobs"]]
-            return self.say("\n".join(rows) or "No jobs yet.")
+            return self.status()
         if cmd == "/drill":
             return self.drill()
         if cmd == "/skip":
@@ -899,12 +1187,25 @@ class Bot:
             if self.s["asking"] and self.s["asking"]["id"] == j["id"]:
                 self.s["asking"] = None
             self.save()
-            return self.say("Rewritten. Send /drill to test it.")
+            if not SELF_DRILL:
+                return self.say("Rewritten. Send /drill to test it.")
+            self.s["queue"] = [q for q in self.s["queue"] if q["id"] != j["id"]]
+            self.say("Rewritten. Testing myself on it now.")
+            return self.train(j)
         if cmd.startswith("/"):
             return self.say("I don't know that command. Try /help.")
         if LOOKS_SECRET.search(text):
             return self.say("That looks like it contains a password or key, so I didn't save it. "
                             "Delete that message and tell me where it's kept instead.")
+        if self.s["plan"]:
+            if YES.fullmatch(text.strip()):
+                return self.accept()
+            self.s["plan"] = None
+            self.save()
+            if NO.fullmatch(text.strip()):
+                return self.say("Okay, cancelled. Tell me again how you'd like it.")
+        if SELF_DRILL and self.s["jobs"] and len(text) < 400 and ABOUT_TIME.search(text) and self.understand(text):
+            return
         if self.s["asking"]:
             item, self.s["asking"] = self.s["asking"], None
             j = self.job(item["id"])
@@ -915,16 +1216,47 @@ class Bot:
                                 "answer:\n\n%s" % (text.strip(), item["q"]))
             if j and nod:
                 self.say("Checking Box again...")
-                return self.drill(only=j)
+                return self.train(j) if SELF_DRILL else self.drill(only=j)
             if j:
                 j["answers"].append({"q": item["q"], "a": text.strip()})
                 self.write_page(j)
                 self.save()
                 self.say("Page updated. Trying that job again...")
-                return self.drill(only=j)
+                return self.train(j) if SELF_DRILL else self.drill(only=j)
         return self.add_jobs(text)
 
+    def tap(self, q):
+        """A button. Only the owner's taps count, and only on the newest plan or the exact draft shown."""
+        if (q.get("from") or {}).get("id") != self.s["owner"]:
+            return
+        try:
+            self.tg("answerCallbackQuery", {"callback_query_id": q["id"]})
+        except Problem:
+            pass
+        what, _, rest = str(q.get("data") or "").partition(":")
+        if what in ("yes", "no"):
+            if not self.s["plan"] or self.s["plan"]["id"] != rest:
+                return self.say("That plan is out of date. Tell me again and I'll make a new one.")
+            if what == "yes":
+                return self.accept()
+            self.s["plan"] = None
+            self.save()
+            return self.say("Okay, cancelled. Tell me again how you'd like it.")
+        if what == "post":
+            jid, _, mark = rest.partition(":")
+            j = self.job(int(jid)) if jid.isdigit() else None
+            words, why = self.post_text(j) if j else (None, "That job is gone.")
+            if why:
+                return self.say(why)
+            now_mark = hashlib.sha256(words.encode()).hexdigest()
+            if now_mark[:12] != mark or now_mark == j.get("last_post"):
+                return self.say("That draft has changed or was already posted. Send /draft %d to see it now." % j["id"])
+            self.post(j, words, "you approved it")
+            self.say("Posted. Receipt saved in Box.")
+
     def update(self, u):
+        if u.get("callback_query"):
+            return self.tap(u["callback_query"])
         m = u.get("message") or {}
         chat, text = m.get("chat") or {}, m.get("text") or ""
         if chat.get("type") in ("group", "supergroup"):
@@ -952,11 +1284,27 @@ class Bot:
             return self.say("I can only read text for now.")
         self.handle(text)
 
-    def run(self):
+    def menu(self):
         try:  # the "/" menu people see in Telegram
             self.tg("setMyCommands", {"commands": [{"command": c, "description": d} for c, d in COMMANDS]})
         except Problem as e:
             print("couldn't set the command menu:", e, flush=True)
+
+    def careful(self, work, *a):
+        try:
+            work(*a)
+        except Problem as e:
+            print("error:", e, flush=True)
+            try:
+                self.say("Something failed: %s" % e)
+            except Problem:
+                pass
+
+    def run(self):
+        self.menu()
+        self.tg("deleteWebhook", {})  # this window takes over from the sleeping version
+        self.s["hook"] = None
+        self.save()
         if self.s["owner"] is None:
             print("Send this to your bot on Telegram:  /start " + self.code, flush=True)
         print("KStudy is running. Ctrl+C stops it.", flush=True)
@@ -964,7 +1312,7 @@ class Bot:
             self.tick()
             try:
                 updates = self.tg("getUpdates", {"offset": self.s["offset"], "timeout": 25,
-                                                 "allowed_updates": ["message"]})
+                                                 "allowed_updates": ["message", "callback_query"]})
             except Problem as e:
                 print(e, flush=True)
                 time.sleep(5)
@@ -972,14 +1320,122 @@ class Bot:
             for u in updates:
                 self.s["offset"] = u["update_id"] + 1
                 self.save()
-                try:
-                    self.update(u)
-                except Problem as e:
-                    print("error:", e, flush=True)
+                self.careful(self.update, u)
+
+
+class Desk:
+    """Takes messages in, answers Telegram at once, and works through them one at a time.
+    Messages are on disk before Telegram hears "got it", so sleeping or crashing loses nothing."""
+
+    def __init__(self, bot, key):
+        self.bot, self.key = bot, key
+        self.box = os.path.join(DATA, "inbox")
+        os.makedirs(self.box, mode=0o700, exist_ok=True)
+        self.lock, self.bell = threading.Lock(), threading.Event()
+        self.bell.set()
+        threading.Thread(target=self.work, daemon=True).start()
+
+    def take(self, u):
+        name = os.path.join(self.box, "%015d.json" % int(u["update_id"]))
+        with open(name + ".tmp", "w") as f:
+            json.dump(u, f)
+        os.replace(name + ".tmp", name)
+        self.bell.set()
+
+    def work(self):
+        while True:
+            self.bell.wait()
+            self.bell.clear()
+            names = sorted(n for n in os.listdir(self.box) if n.endswith(".json"))
+            while names:
+                with self.lock:
+                    path = os.path.join(self.box, names.pop(0))
                     try:
-                        self.say("Something failed: %s" % e)
-                    except Problem:
-                        pass
+                        with open(path) as f:
+                            u = json.load(f)
+                        os.remove(path)
+                        if u["update_id"] >= self.bot.s["offset"]:
+                            self.bot.s["offset"] = u["update_id"] + 1
+                            self.bot.save()
+                            self.bot.careful(self.bot.update, u)
+                    except Exception as e:  # one bad message must not stop the rest
+                        print("skipped a message:", repr(e), flush=True)
+                names = names or sorted(n for n in os.listdir(self.box) if n.endswith(".json"))
+            if not self.bell.is_set():
+                let_sleep()
+
+    def tick(self):
+        with self.lock:
+            self.bot.careful(self.bot.tick)
+
+
+def local_key(name):
+    path = os.path.join(DATA, name)
+    os.makedirs(DATA, mode=0o700, exist_ok=True)
+    if not os.path.exists(path):
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+            f.write(secrets.token_hex(24))
+    with open(path) as f:
+        return f.read().strip()
+
+
+def serve():
+    url = os.environ.get("KSTUDY_URL", "").rstrip("/")
+    if not url.startswith("https://"):
+        sys.exit("Set KSTUDY_URL to this Sprite's https address first.")
+    bot, key = Bot(), local_key("hook_key")
+    desk = Desk(bot, key)
+
+    class Door(StandinServer):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", SITE)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self):
+            given = self.headers.get("X-Telegram-Bot-Api-Secret-Token") or self.headers.get("X-KStudy-Key") or ""
+            if not hmac.compare_digest(given.encode(), key.encode()):
+                return self.reply(403, {"error": "no"})
+            try:
+                size = int(self.headers.get("Content-Length", 0))
+                if size > 500000:
+                    return self.reply(413, {"error": "too big"})
+                raw = self.rfile.read(size)
+                if self.path == "/telegram":
+                    hold()  # before answering: a Sprite may sleep the moment it has replied
+                    desk.take(json.loads(raw))
+                elif self.path == "/tick":
+                    desk.tick()
+                else:
+                    return self.reply(404, {"error": "no"})
+                self.reply(200, {"ok": True})
+            except (ValueError, KeyError, TypeError):
+                self.reply(400, {"error": "bad request"})
+
+    server = ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", 8080))), Door)
+    if bot.s["hook"] != url:
+        bot.menu()
+        bot.tg("setWebhook", {"url": url + "/telegram", "secret_token": key, "max_connections": 2,
+                              "allowed_updates": ["message", "callback_query"]})
+        bot.s["hook"] = url
+        bot.save()
+    if bot.s["owner"] is None:
+        print("Send this to your bot on Telegram:  /start " + bot.code, flush=True)
+    print("KStudy is ready and will sleep between messages.", flush=True)
+    server.serve_forever()
+
+
+def wake():
+    """Run by a schedule. The service may still be starting, so try for a minute."""
+    port, key = os.environ.get("PORT", "8080"), local_key("hook_key")
+    for _ in range(30):
+        try:
+            status, _raw = fetch("POST", "http://127.0.0.1:%s/tick" % port, {}, {"X-KStudy-Key": key}, timeout=840)
+            return 0 if status == 200 else 1
+        except Problem:
+            time.sleep(2)
+    return 1
 
 
 def check():
@@ -987,8 +1443,11 @@ def check():
     tests = [
         ("Box", lambda: "folder id " + box_folder(FOLDER)),
         ("OpenRouter", lambda: "replied " + json.dumps(ask_ai("Reply with JSON only.", 'Reply {"ok": true}'))),
-        ("Telegram", lambda: "@" + json.loads(http("GET", base("telegram") + "/getMe")[1])["result"]["username"]),
+        ("Telegram", lambda: "@" + json.loads(fetch("GET", base("telegram") + "/getMe")[1])["result"]["username"]),
     ]
+    print("%s Stay awake  %s" % (("OK  ", "Fly will keep this Sprite up while it works") if awake(True, 1)
+                                 else ("FAIL", "couldn't reach Fly's keep-awake")), flush=True)
+    let_sleep()
     for name, fn in tests:
         try:
             print("OK   %-11s %s" % (name, fn()), flush=True)
@@ -1010,6 +1469,10 @@ if __name__ == "__main__":
                 sys.exit("Set KSTUDY_SECRET (16+ characters) first.")
             print("Stand-in listening on 8080", flush=True)
             ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", 8080))), StandinServer).serve_forever()
+        elif mode == "serve":
+            serve()
+        elif mode == "wake":
+            sys.exit(wake())
         elif mode == "bot":
             Bot().run()
         else:
