@@ -2,7 +2,7 @@
 
 **Go offline. Your work keeps moving.** KStudy is a personal agent on Telegram that covers your jobs while you're away. It has to prove it can do a job before it's allowed to touch it.
 
-Built for Fly.io Hack-mas 2026. Live demo: https://kstudy-standin-cauwf.sprites.app
+Built for Fly.io Hack-mas 2026. Live demo: https://kstudybot.vercel.app (a short address for the `kstudy-standin` Sprite, which serves the page and runs the drills)
 
 ## What it does
 
