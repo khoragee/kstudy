@@ -67,7 +67,7 @@ def send(t,chat=1,kind="private",want=1,frm=1):
 p=bot(); code=p.stdout.readline().split()[-1]
 assert send("/start wrong",chat=66,want=0)==[]
 assert "cover for you" in send("/start "+code)[0]
-assert "can't work for you" in send("/jobs",chat=66)[0] and send("/jobs",chat=66,want=0)==[]; assert len(menu[0])==11
+assert "can't work for you" in send("/jobs",chat=66)[0]; assert len(menu[0])==11
 assert send("/drill",kind="group",want=0)==[]
 print(send("client site..., rent..., plants"));
 r=send("/drill",want=3); print(*r,sep="\n--\n")

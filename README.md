@@ -2,7 +2,14 @@
 
 **Go offline. Your work keeps moving.** KStudy is a personal agent on Telegram that covers your jobs while you're away. It has to prove it can do a job before it's allowed to touch it.
 
-Built for Fly.io Hack-mas 2026. Live demo: https://kstudybot.vercel.app (a short address for the `kstudy-standin` Sprite, which serves the page and runs the drills)
+Built for Fly.io Hack-mas 2026.
+
+## Try it
+
+- **On Telegram:** [@kstudyybot](https://t.me/kstudyybot). Tap an example, or send a note about a job as if you were handing it over. It runs the same test KStudy has to pass.
+- **On the web:** https://kstudybot.vercel.app, a short address for the `kstudy-standin` Sprite, which serves the page and runs the drills.
+
+The bot works for one owner, so visitors can't give it jobs. They get the test only, with a made-up Box folder.
 
 ## What it does
 
@@ -40,7 +47,7 @@ Plain English covers most of it. These are there if you want them.
 | `/wrong 1` | Takes away its permission until it passes again |
 | `/delete 2` | Forgets a job |
 
-The bot belongs to one person. Anyone else who messages it gets a link to the web demo.
+These work for the bot's owner only. Visitors get the test described in [Try it](#try-it), with a daily limit. Nothing they send can reach the owner's jobs, files, schedule or group.
 
 ## Built to sleep
 
@@ -143,6 +150,7 @@ The URL is public so Telegram can reach it. Requests without the right secret he
 |---|---|---|
 | `KSTUDY_AUTO` | `1` | `0` turns off self-testing |
 | `KSTUDY_TESTS` | `10` | Self-tests per day |
+| `KSTUDY_VISITORS` | `15` | Live tests a day for all Telegram visitors together |
 | `KSTUDY_UTC_OFFSET` | `1` | Your time zone, in hours from UTC |
 | `KSTUDY_MODEL` | `openrouter/free` | Any OpenRouter model |
 | `KSTUDY_SITE` | the live demo | Where visitors are sent |
@@ -161,6 +169,6 @@ Both run against fake Box, Telegram and AI services. No accounts or packages nee
 - `kstudy.py`: the bot, the stand-in and the demo server (Python standard library only)
 - `demo.html`: the web demo
 - `test_kstudy.py`: drills, drafts, permissions and the web demo
-- `test_autonomy.py`: self-testing, plain-English plans, scheduling and the webhook
+- `test_autonomy.py`: self-testing, plain-English plans, scheduling, visitors and the webhook
 
 Built with Claude.

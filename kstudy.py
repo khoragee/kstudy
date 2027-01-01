@@ -530,10 +530,15 @@ COMMANDS = [("jobs", "Your jobs and their scores"), ("drill", "Run the fire dril
             ("edit", "Rewrite a job: /edit 2 new text"), ("skip", "Skip the current question"),
             ("wrong", "Tell me I got a job wrong"), ("delete", "Forget a job"), ("help", "How this works")]
 
-VISITOR = """I'm KStudy, a personal agent that covers for one person, so I can't work for you here.
+VISITOR = """Hi, I'm KStudy. I cover for one person while they're offline, but only on jobs I've proved I can do.
 
-See what I do and run a fire drill yourself:
-""" + SITE
+I can't work for you here, but you can give me the same test I have to pass. Tap an example, or send me a note about a job, as if you were handing it over.
+
+Please don't send real account numbers or passwords. Your note goes to an AI model, and I don't keep it.
+
+See a real run: """ + SITE
+VISITOR_TRIES = [("Vague rent", "v:vague"), ("Rent with a file", "v:rent"), ("Weekly post", "v:weekly")]
+VISITOR_DRILLS = int(os.environ.get("KSTUDY_VISITORS", 15))  # a day, for everyone together
 
 HELP = """I'm KStudy. I cover for you while you're offline, but only on jobs I've proved I can do.
 
@@ -604,7 +609,7 @@ class Bot:
             with open(self.file) as f:
                 self.s.update(json.load(f))
         self.code = secrets.token_hex(4)
-        self.greeted = set()
+        self.guests = {"day": None, "drills": 0, "seen": {}}  # in memory only: visitors leave no trace
         if not self.s["folder"]:
             self.s["folder"] = box_folder(FOLDER)
             self.save()
@@ -629,6 +634,60 @@ class Bot:
                 body["reply_markup"] = {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in buttons]]}
             m = self.tg("sendMessage", body)
         return m.get("message_id")
+
+    def tell(self, chat, text, buttons=None):
+        """A message to a visitor. Never goes to the owner's chat or the group."""
+        body = {"chat_id": chat, "text": text[:4000]}
+        if buttons:
+            body["reply_markup"] = {"inline_keyboard": [[{"text": t, "callback_data": d}] for t, d in buttons]}
+        self.tg("sendMessage", body)
+
+    def visitor(self, chat, text, example=None):
+        """Strangers can run the public drill on a made-up Box folder. Nothing here can read or
+        change the owner's jobs, files, schedule or group."""
+        today, g = now_local().strftime("%Y-%m-%d"), self.guests
+        if g["day"] != today:
+            self.guests = g = {"day": today, "drills": 0, "seen": {}}
+        if len(g["seen"]) >= 500 and chat not in g["seen"]:
+            return
+        mine = g["seen"][chat] = g["seen"].get(chat, 0) + 1
+        if mine > 12:  # enough to try it properly, not enough to run up a bill
+            return
+        if mine == 12:
+            return self.tell(chat, "That's all I can do for you today. You can carry on at " + SITE)
+        note = EXAMPLES.get(example) or text.strip()
+        if not example and (note.startswith("/") or len(note) < 20):
+            return self.tell(chat, VISITOR, VISITOR_TRIES)
+        if len(note) > 1200:
+            return self.tell(chat, "That's a bit long for me. Please keep it under 1,200 characters.")
+        if LOOKS_SECRET.search(note):
+            return self.tell(chat, "That looks like it contains a password or key, so I didn't use it. "
+                                   "Delete that message and say where it's kept instead.")
+        if not STANDIN_URL or (not example and g["drills"] >= VISITOR_DRILLS):
+            return self.tell(chat, "I've run all my visitor tests for today. The examples still work, and so does " + SITE,
+                             VISITOR_TRIES if STANDIN_URL else None)
+        if not example:
+            g["drills"] += 1
+            self.tell(chat, "My stand-in is reading your note. It can only use the note and a sample Box folder...")
+        try:
+            status, raw = fetch("POST", STANDIN_URL + "/try", {"note": note, "files": list(SAMPLE)}, timeout=75)
+            got = json.loads(raw)
+        except (Problem, ValueError):
+            status, got = 0, {}
+        if status != 200 or "passed" not in got:
+            return self.tell(chat, "I couldn't reach my test machine. Please try that again in a minute." if example else
+                             "The free AI model isn't answering right now. The examples still work.", VISITOR_TRIES)
+        out = ["The note:\n\u201c%s\u201d" % note] if example else []
+        if got["passed"]:
+            steps = "\n".join("%d. %s" % (n, x.get("do")) for n, x in enumerate(got["steps"], 1))
+            out.append("\u2705 Passed. I could do this from your note alone:\n" + steps)
+            out.append("That's one pass. I need %d in a row before I may touch a job." % PASSES_NEEDED)
+        else:
+            out.append("\u270b Stuck. I'd have to guess, so I'd refuse this job.\n\n" + str(got.get("question")))
+            out.append("Fix the note and send me the whole thing again.")
+        if got.get("saved"):
+            out.append("(Saved result from %s. Send your own note to run it live.)" % got["saved"])
+        self.tell(chat, "\n\n".join(out), VISITOR_TRIES)
 
     def progress(self, mid, text):
         try:
@@ -1227,7 +1286,17 @@ class Bot:
 
     def tap(self, q):
         """A button. Only the owner's taps count, and only on the newest plan or the exact draft shown."""
-        if (q.get("from") or {}).get("id") != self.s["owner"]:
+        who, data = (q.get("from") or {}).get("id"), str(q.get("data") or "")
+        if self.s["owner"] is None:
+            return
+        if who != self.s["owner"]:
+            chat = (q.get("message") or {}).get("chat") or {}
+            if chat.get("type") == "private" and chat.get("id") == who and data[:2] == "v:" and data[2:] in EXAMPLES:
+                try:
+                    self.tg("answerCallbackQuery", {"callback_query_id": q["id"]})
+                except Problem:
+                    pass
+                self.visitor(who, "", data[2:])
             return
         try:
             self.tg("answerCallbackQuery", {"callback_query_id": q["id"]})
@@ -1276,10 +1345,7 @@ class Bot:
                 self.say(HELP)
             return
         if chat.get("id") != self.s["owner"]:
-            if chat["id"] not in self.greeted and len(self.greeted) < 500:  # once each, never a chat
-                self.greeted.add(chat["id"])
-                self.tg("sendMessage", {"chat_id": chat["id"], "text": VISITOR})
-            return
+            return self.visitor(chat["id"], text)
         if not text:
             return self.say("I can only read text for now.")
         self.handle(text)
@@ -1295,6 +1361,10 @@ class Bot:
             work(*a)
         except Problem as e:
             print("error:", e, flush=True)
+            u = a[0] if a and isinstance(a[0], dict) else {}
+            who = ((u.get("callback_query") or u.get("message") or {}).get("from") or {}).get("id")
+            if who and who != self.s["owner"]:
+                return
             try:
                 self.say("Something failed: %s" % e)
             except Problem:

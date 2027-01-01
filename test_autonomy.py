@@ -77,6 +77,31 @@ plan[0]={"kind":"going_away","back":"garbage","do":[{"job":1,"date":"2027-01-09"
 plan[0]={"kind":"schedule","do":[{"job":1,"date":"2020-01-01","time":"10:00"}]}; assert "passed" in msg("post it today at 10")[0]
 plan[0]="down"; assert "isn't answering" in msg("I'm away till friday")[0] and not b.s["away"]
 plan[0]={"kind":"other"}; c=asked[0]; assert "password" in msg("my password is hunter2")[0]
+# visitors: a made-up drill only, capped, and never anywhere near the owner's things
+before=json.dumps(b.s,sort_keys=True); real=k.fetch; calls=[]; ans=[(200,{"passed":False,"kind":"fact","question":"Which account?","steps":[]})]
+def ff(m,url,body=None,headers=None,timeout=90):
+    calls.append((url,body)); assert url=="https://standin.example/try" and not headers,url
+    if ans[0]=="down": raise k.Problem("down")
+    return ans[0][0],json.dumps(ans[0][1]).encode()
+k.fetch=ff; k.STANDIN_URL="https://standin.example"; own=len([o for o in out if o["chat_id"]==1]); np=len(posts)
+def guest(t,who=66):
+    n=len(out); b.careful(b.update,{"update_id":1,"message":{"chat":{"id":who,"type":"private"},"from":{"id":who},"text":t}}); return out[n:]
+def gtap(d,who=66,chat=None,kind="private"):
+    n=len(out); b.careful(b.update,{"update_id":1,"callback_query":{"id":"c","from":{"id":who},"data":d,"message":{"chat":{"id":chat or who,"type":kind}}}}); return out[n:]
+r=guest("/start"); assert "same test" in r[0]["text"] and len(r[0]["reply_markup"]["inline_keyboard"])==3 and not calls
+r=guest("Rent is due on the 5th, pay it from the usual account"); assert len(r)==2 and "Which account?" in r[1]["text"] and calls[-1][1]["files"]==list(k.SAMPLE); print(r[1]["text"])
+ans[0]=(200,{"passed":True,"kind":"fact","question":"","steps":[{"do":"Open the file","quote":"x"}],"saved":"31 Dec 2026"})
+r=gtap("v:weekly"); assert len(r)==1 and "Passed" in r[0]["text"] and "Saved result" in r[0]["text"] and calls[-1][1]["note"]==k.EXAMPLES["weekly"]; print(r[0]["text"])
+c=len(calls); assert gtap("yes:1")==[] and gtap("post:1:abc")==[] and gtap("v:nope")==[] and gtap("v:rent",chat=1)==[] and gtap("v:rent",chat=-7,kind="group")==[] and len(calls)==c
+assert "password" in guest("the password is hunter2 and the rent is due")[0]["text"] and len(calls)==c
+ans[0]="down"; assert "isn't answering" in guest("Please water the plants every single Friday",67)[1]["text"]
+ans[0]=(429,{"error":"x"}); assert "isn't answering" in guest("Please water the plants every single Friday",67)[1]["text"]
+for cmd in ("/away","/delete 1","/auto 1 mon 10:00","/link","I'm off till Monday, post the update Sunday at 10am"): guest(cmd,68)
+k.VISITOR_DRILLS=0; assert "all my visitor tests" in guest("Please water the plants every single Friday",69)[0]["text"]
+for _ in range(20): z=guest("/start",70)
+assert z==[] and sum(o["chat_id"]==70 for o in out)==12
+assert json.dumps(b.s,sort_keys=True)==before and len(posts)==np and len([o for o in out if o["chat_id"]==1])==own
+k.fetch=real; k.STANDIN_URL=""; print("VISITORS: PASSED")
 # 8 the sleeping version: wrong key refused, messages survive on disk, no repeats
 del b; threading.Thread(target=k.serve,daemon=True).start()
 import time as T; T.sleep(1)
