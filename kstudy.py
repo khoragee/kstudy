@@ -38,7 +38,7 @@ SECRET = os.environ.get("KSTUDY_SECRET", "")
 PASSES_NEEDED = 3
 SELF_DRILL = os.environ.get("KSTUDY_AUTO", "1") != "0"  # test jobs without being told to
 TESTS_A_DAY = int(os.environ.get("KSTUDY_TESTS", 10))   # its own tests, to stay inside free AI limits
-SITE = os.environ.get("KSTUDY_SITE", "https://kstudy-standin-cauwf.sprites.app")
+SITE = os.environ.get("KSTUDY_SITE", "https://kstudybot.vercel.app")
 UTC_OFFSET = float(os.environ.get("KSTUDY_UTC_OFFSET", 1))  # Lagos
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 LATE_LIMIT = 60  # minutes; a job missed by more than this waits for a human
